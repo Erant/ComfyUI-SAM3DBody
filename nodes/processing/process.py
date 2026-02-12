@@ -1,3 +1,4 @@
+import math
 import os
 import tempfile
 import torch
@@ -70,6 +71,48 @@ def _load_sam3d_model(model_config: dict):
 
     return result
 
+
+def _fov_to_intrinsics_tensor(fov_degrees, img_h, img_w):
+    """Convert a field-of-view angle (degrees) to a [1, 3, 3] camera intrinsics tensor.
+
+    Uses the longer image dimension to compute focal length, matching the convention
+    in sam_3d_body's geometry_utils.get_focalLength_from_fieldOfView().
+    """
+    img_size = max(img_h, img_w)
+    focal = img_size / (2 * math.tan(math.radians(fov_degrees) / 2))
+    K = torch.zeros(1, 3, 3)
+    K[0, 0, 0] = focal
+    K[0, 1, 1] = focal
+    K[0, 0, 2] = img_w / 2.0
+    K[0, 1, 2] = img_h / 2.0
+    K[0, 2, 2] = 1.0
+    return K
+
+
+def _resolve_cam_intrinsics(intrinsics, fov_degrees, img_h, img_w):
+    """Resolve camera intrinsics from optional inputs.
+
+    Priority: intrinsics tensor > fov_degrees > None (use library default).
+
+    Returns a [1, 3, 3] float tensor, or None to use the library default.
+    """
+    if intrinsics is not None:
+        if isinstance(intrinsics, torch.Tensor):
+            cam_int = intrinsics.squeeze().cpu().float()
+        else:
+            cam_int = torch.tensor(np.array(intrinsics), dtype=torch.float32).squeeze()
+        if cam_int.ndim == 3:
+            cam_int = cam_int[0]
+        # Ensure [1, 3, 3]
+        cam_int = cam_int.unsqueeze(0) if cam_int.ndim == 2 else cam_int
+        return cam_int
+
+    if fov_degrees is not None and fov_degrees > 0:
+        return _fov_to_intrinsics_tensor(fov_degrees, img_h, img_w)
+
+    return None
+
+
 class SAM3DBodyProcess:
     """
     Performs 3D human mesh reconstruction from a single image.
@@ -104,6 +147,16 @@ class SAM3DBodyProcess:
                 "mask": ("MASK", {
                     "tooltip": "Optional segmentation mask to guide reconstruction"
                 }),
+                "fov_degrees": ("FLOAT", {
+                    "default": 0.0,
+                    "min": 0.0,
+                    "max": 180.0,
+                    "step": 0.5,
+                    "tooltip": "Camera field of view in degrees (0 = use default). Overridden by intrinsics if both provided. Can be estimated externally e.g. via MoGe2."
+                }),
+                "intrinsics": ("INTRINSICS", {
+                    "tooltip": "Camera intrinsics [3,3] matrix (fx, fy, cx, cy). Overrides fov_degrees if both provided. Can come from Depth Anything V3 or any FOV estimator."
+                }),
             }
         }
 
@@ -125,7 +178,8 @@ class SAM3DBodyProcess:
 
         return np.array([[cmin, rmin, cmax, rmax]], dtype=np.float32)
 
-    def process(self, model, image, bbox_threshold=0.8, inference_type="full", mask=None):
+    def process(self, model, image, bbox_threshold=0.8, inference_type="full",
+                mask=None, fov_degrees=0.0, intrinsics=None):
         """Process image and reconstruct 3D human mesh.
 
         Args:
@@ -134,6 +188,8 @@ class SAM3DBodyProcess:
             bbox_threshold: Detection confidence threshold
             inference_type: "full", "body", or "hand"
             mask: Optional segmentation mask
+            fov_degrees: Camera FOV in degrees (0 = use default)
+            intrinsics: Optional camera intrinsics [3,3] matrix
         """
         from ..sam_3d_body import SAM3DBodyEstimator
 
@@ -153,6 +209,10 @@ class SAM3DBodyProcess:
 
         # Convert ComfyUI image to numpy (BGR format for OpenCV)
         img_bgr = comfy_image_to_numpy(image)
+        img_h, img_w = img_bgr.shape[:2]
+
+        # Resolve camera intrinsics from optional inputs
+        cam_int = _resolve_cam_intrinsics(intrinsics, fov_degrees, img_h, img_w)
 
         # Convert mask if provided and compute bounding box
         mask_np = None
@@ -173,6 +233,7 @@ class SAM3DBodyProcess:
                 tmp_path,
                 bboxes=bboxes,
                 masks=mask_np,
+                cam_int=cam_int,
                 bbox_thr=bbox_threshold,
                 use_mask=(mask is not None),
                 inference_type=inference_type,
@@ -250,7 +311,10 @@ class SAM3DBodyProcess:
 
 class SAM3DBodyProcessAdvanced:
     """
-    Advanced processing node with full control over detection, segmentation, and FOV estimation.
+    Advanced processing node with full control over detection, segmentation, and camera FOV.
+
+    Camera intrinsics can be provided directly (e.g. from Depth Anything V3) or computed
+    from a FOV angle (e.g. estimated externally via MoGe2 or read from EXIF metadata).
     """
 
     @classmethod
@@ -289,10 +353,6 @@ class SAM3DBodyProcessAdvanced:
                     "default": "none",
                     "tooltip": "Segmentation model to use (requires segmentor_path)"
                 }),
-                "fov_name": (["none", "moge2"], {
-                    "default": "none",
-                    "tooltip": "FOV estimator to use (requires fov_path)"
-                }),
             },
             "optional": {
                 "detector_path": ("STRING", {
@@ -303,12 +363,18 @@ class SAM3DBodyProcessAdvanced:
                     "default": "",
                     "tooltip": "Path to segmentor model or set SAM3D_SEGMENTOR_PATH env var"
                 }),
-                "fov_path": ("STRING", {
-                    "default": "",
-                    "tooltip": "Path to FOV model or set SAM3D_FOV_PATH env var"
-                }),
                 "mask": ("MASK", {
                     "tooltip": "Optional pre-computed segmentation mask"
+                }),
+                "fov_degrees": ("FLOAT", {
+                    "default": 0.0,
+                    "min": 0.0,
+                    "max": 180.0,
+                    "step": 0.5,
+                    "tooltip": "Camera field of view in degrees (0 = use default). Overridden by intrinsics if both provided. Can be estimated externally e.g. via MoGe2."
+                }),
+                "intrinsics": ("INTRINSICS", {
+                    "tooltip": "Camera intrinsics [3,3] matrix (fx, fy, cx, cy). Overrides fov_degrees if both provided. Can come from Depth Anything V3 or any FOV estimator."
                 }),
             }
         }
@@ -333,7 +399,8 @@ class SAM3DBodyProcessAdvanced:
 
     def process_advanced(self, model, image, bbox_threshold=0.8, nms_threshold=0.3,
                         inference_type="full", detector_name="none", segmentor_name="none",
-                        fov_name="none", detector_path="", segmentor_path="", fov_path="", mask=None):
+                        detector_path="", segmentor_path="", mask=None,
+                        fov_degrees=0.0, intrinsics=None):
         """Process image with advanced options.
 
         Args:
@@ -344,11 +411,11 @@ class SAM3DBodyProcessAdvanced:
             inference_type: "full", "body", or "hand"
             detector_name: Human detector to use
             segmentor_name: Segmentation model to use
-            fov_name: FOV estimator to use
             detector_path: Path to detector model
             segmentor_path: Path to segmentor model
-            fov_path: Path to FOV model
             mask: Optional pre-computed segmentation mask
+            fov_degrees: Camera FOV in degrees (0 = use default)
+            intrinsics: Optional camera intrinsics [3,3] matrix
         """
         from ..sam_3d_body import SAM3DBodyEstimator
 
@@ -361,7 +428,6 @@ class SAM3DBodyProcessAdvanced:
         # Initialize optional components
         detector = None
         segmentor = None
-        fov_estimator = None
 
         # Load detector if specified
         if detector_name != "none":
@@ -377,24 +443,22 @@ class SAM3DBodyProcessAdvanced:
                 from tools.build_sam import HumanSegmentor
                 segmentor = HumanSegmentor(name=segmentor_name, device=device, path=segmentor_path)
 
-        # Load FOV estimator if specified
-        if fov_name != "none":
-            fov_path = fov_path or os.environ.get("SAM3D_FOV_PATH", "")
-            if fov_path:
-                from tools.build_fov_estimator import FOVEstimator
-                fov_estimator = FOVEstimator(name=fov_name, device=device, path=fov_path)
-
-        # Create estimator with optional components
+        # Create estimator (no fov_estimator — intrinsics are resolved externally)
         estimator = SAM3DBodyEstimator(
             sam_3d_body_model=sam_3d_model,
             model_cfg=model_cfg,
             human_detector=detector,
             human_segmentor=segmentor,
-            fov_estimator=fov_estimator,
+            fov_estimator=None,
         )
 
         # Convert image and mask
         img_bgr = comfy_image_to_numpy(image)
+        img_h, img_w = img_bgr.shape[:2]
+
+        # Resolve camera intrinsics from optional inputs
+        cam_int = _resolve_cam_intrinsics(intrinsics, fov_degrees, img_h, img_w)
+
         mask_np = None
         bboxes = None
         if mask is not None:
@@ -413,6 +477,7 @@ class SAM3DBodyProcessAdvanced:
                 tmp_path,
                 bboxes=bboxes,
                 masks=mask_np,
+                cam_int=cam_int,
                 bbox_thr=bbox_threshold,
                 nms_thr=nms_threshold,
                 use_mask=(mask is not None or segmentor is not None),
