@@ -2,452 +2,294 @@
 
 ## Problem Statement
 
-The SAM3D model is loaded inside an isolated subprocess managed by `comfy_env`,
-but there is no mechanism to unload it on demand. When ComfyUI's memory manager
-requests a cache flush (e.g., `soft_empty_cache` / `free_memory`), the model in
-the subprocess remains loaded, wasting GPU VRAM that other models could use.
+The SAM3D model is loaded inside an isolated persistent subprocess managed by
+`comfy_env`'s `PersistentVenvWorker`, but there is no mechanism to unload it on
+demand. When ComfyUI's memory manager requests a cache flush (e.g.,
+`soft_empty_cache` / `free_memory`), the model in the subprocess remains loaded,
+permanently consuming GPU VRAM until ComfyUI itself exits.
 
 ## Architecture Analysis
 
-### Current Data Flow
+### How It Actually Works (comfy_env v0.0.41)
 
-```
-LoadSAM3DBodyModel (main process, wrapped by comfy_env)
-  -> Returns config dict {ckpt_path, mhr_path, device}
+The `@isolated` decorator (or `wrap_nodes()`) creates a `PersistentVenvWorker`
+for the SAM3DBody environment. This worker:
 
-SAM3DBodyProcess.process() (ephemeral comfy_env subprocess)
-  -> _load_sam3d_model(config)     # lazy load + cache in _MODEL_CACHE
-  -> SAM3DBodyEstimator(model)     # run inference
-  -> return mesh_data, skeleton, debug_image
-  -> subprocess exits (worker.shutdown())
-```
-
-### Key Findings
-
-1. **`comfy_env` spawns a fresh subprocess for every node execution** and kills
-   it when the call completes. Workers are NOT persistent across calls.
-
-2. **`_MODEL_CACHE` is effectively dead code.** Since each call runs in a new
-   subprocess, the module-level cache never gets a hit. The model is loaded from
-   disk on every single inference call.
-
-3. **Model memory IS freed automatically** when the ephemeral subprocess exits,
-   but this happens after every call rather than being controlled by ComfyUI's
-   memory manager.
-
-4. **No ComfyUI `model_management` integration exists.** The model is invisible
-   to ComfyUI's VRAM tracking, priority-based unloading, and cache flushing.
-
-5. **The isolation is required** because SAM3D's dependencies (detectron2,
-   pytorch-lightning, hydra, etc.) conflict with the main ComfyUI environment.
-
-### Core Tension
-
-There are two problems masquerading as one:
-
-- **Performance**: Model reloads from disk on every call because workers are
-  ephemeral and `_MODEL_CACHE` is never reused.
-- **Memory management**: No integration with ComfyUI's memory manager, so even
-  if we make the model persistent, ComfyUI cannot request its unloading.
-
-A complete solution must address both.
-
-## Options Evaluated
-
-### Option A: Persistent Model Server (Recommended)
-
-Create a **standalone persistent subprocess** that holds the loaded model
-between node executions, independent of comfy_env's per-call workers. The main
-process communicates with it via IPC to request loads, inference, and unloads.
-
-#### Architecture
+1. **Stays alive across node calls** -- cached in a global `_workers` dict
+   (`decorator.py:156`), reused via `_get_or_create_worker()` (`decorator.py:160`)
+2. **Runs a persistent subprocess** -- a `while True` loop reading JSON commands
+   from stdin (`_PERSISTENT_WORKER_SCRIPT` in `venv.py:476-533`)
+3. **Caches the model in-process** -- `_MODEL_CACHE` at module level in the
+   subprocess (`process.py:29-30`) holds the loaded model between calls
+4. **Only shuts down at ComfyUI exit** -- via `atexit.register(shutdown_all_processes)`
+   (`decorator.py:208`)
 
 ```
 Main ComfyUI Process
-  |
-  |-- ModelManager (singleton)
-  |     |-- Manages model server subprocess lifecycle
-  |     |-- Integrates with comfy.model_management
-  |     |-- Sends unload commands on cache flush
-  |
-  |-- LoadSAM3DBodyModel node
-  |     |-- Ensures model server is running
-  |     |-- Returns config + server address
-  |
-  +-- comfy_env ephemeral workers (for process nodes)
-        |-- Connect to model server via socket
-        |-- Send inference requests
-        |-- Receive results
-        |-- Exit (no model loaded locally)
-
-Model Server (persistent subprocess, runs in comfy_env venv)
-  |-- Listens on Unix domain socket
-  |-- Loads model on first request, caches in memory
-  |-- Handles: load, infer, unload, ping, shutdown
-  |-- Unloads model: deletes refs, moves to CPU, empty_cache
+  └── _workers = {"sam3d:/path/to/venv/python": PersistentVenvWorker}
+        └── subprocess.Popen (persistent, alive for entire session)
+              └── while True: read JSON command from stdin
+                    └── _MODEL_CACHE = {"model.ckpt": {model, cfg, device, ...}}
+                          └── sam_3d_model (on CUDA -- VRAM consumed permanently)
 ```
 
-#### Components
+### Current IPC Protocol
 
-**1. `nodes/processing/model_server.py` - Persistent Subprocess**
+The persistent worker script (`_PERSISTENT_WORKER_SCRIPT`) handles:
+- `{"type": "call_method", "module": ..., "class_name": ..., "method_name": ..., "inputs_path": ..., "outputs_path": ...}` -- call a class method
+- `{"type": "call_module", "module": ..., "func": ..., "inputs_path": ..., "outputs_path": ...}` -- call a module function
+- `{"method": "shutdown"}` -- exit the loop and terminate
 
-A standalone script that runs in the comfy_env isolated Python environment:
+There is **no unload command**.
+
+### Key Insight
+
+We don't need a separate model server. The persistent subprocess already exists
+and already holds the model. We just need:
+1. A function in the worker that can unload the model
+2. A way to call that function from the main process
+3. A hook into ComfyUI's memory management to trigger it
+
+The existing `call_module` IPC mechanism already lets the main process call
+arbitrary functions in the subprocess. We can use it to call an unload function
+without modifying comfy_env at all.
+
+## Proposed Implementation (Recommended)
+
+### Overview
+
+```
+ComfyUI memory manager calls soft_empty_cache()
+  └── Our hook intercepts this
+        └── Calls worker.call_module("nodes.processing.process", "_unload_sam3d_model")
+              └── In the persistent subprocess:
+                    └── _MODEL_CACHE.clear()
+                    └── del model references
+                    └── gc.collect()
+                    └── torch.cuda.empty_cache()
+                    └── VRAM freed! (subprocess stays alive for fast reload)
+```
+
+### Component 1: Unload Function in Worker (process.py, process_multiple.py)
+
+Add an `_unload_sam3d_model()` function alongside the existing `_load_sam3d_model()`.
+Since this runs inside the persistent subprocess, it has direct access to
+`_MODEL_CACHE` and the CUDA context.
 
 ```python
-# Runs as: <comfy_env_python> model_server.py <socket_path>
-class SAM3DModelServer:
-    def __init__(self, socket_path):
-        self.socket_path = socket_path
-        self.model_cache = {}
-        self.server = None
+# process.py (and process_multiple.py)
 
-    def handle_load(self, config):
-        """Load model if not already cached."""
-        cache_key = config["ckpt_path"]
-        if cache_key not in self.model_cache:
-            from sam_3d_body import load_sam_3d_body
-            model, cfg, _ = load_sam_3d_body(...)
-            self.model_cache[cache_key] = {"model": model, "cfg": cfg, ...}
-        return {"status": "ok", "cache_key": cache_key}
+def _unload_sam3d_model(cache_key=None):
+    """
+    Unload SAM 3D Body model from GPU memory.
 
-    def handle_infer(self, request):
-        """Run inference using cached model."""
-        loaded = self.model_cache[request["cache_key"]]
-        estimator = SAM3DBodyEstimator(loaded["model"], ...)
-        outputs = estimator.process_one_image(request["image_path"], ...)
-        return {"status": "ok", "outputs": serialize(outputs)}
+    Called via IPC from the main process when ComfyUI's memory manager
+    requests a cache flush. The persistent worker subprocess stays alive
+    (Python + deps remain imported) so reloading is faster than a cold start.
 
-    def handle_unload(self, request):
-        """Unload model and free GPU memory."""
-        cache_key = request.get("cache_key")  # None = unload all
-        if cache_key:
-            entry = self.model_cache.pop(cache_key, None)
-            if entry:
-                del entry["model"]
-        else:
-            self.model_cache.clear()
-        gc.collect()
+    Args:
+        cache_key: Specific model checkpoint path to unload, or None to unload all.
+
+    Returns:
+        Dict with status and freed memory info.
+    """
+    import gc
+    import torch
+
+    freed_keys = []
+
+    if cache_key and cache_key in _MODEL_CACHE:
+        entry = _MODEL_CACHE.pop(cache_key)
+        _deep_delete_model(entry)
+        freed_keys.append(cache_key)
+    elif cache_key is None:
+        freed_keys = list(_MODEL_CACHE.keys())
+        for entry in _MODEL_CACHE.values():
+            _deep_delete_model(entry)
+        _MODEL_CACHE.clear()
+
+    gc.collect()
+    if torch.cuda.is_available():
         torch.cuda.empty_cache()
-        return {"status": "ok"}
 
-    def run(self):
-        """Main event loop - accept and handle commands."""
-        # Listen on Unix socket, process JSON commands
-```
+    print(f"[SAM3DBody] Unloaded models: {freed_keys or 'none cached'}")
+    return {"status": "ok", "freed": freed_keys}
 
-**2. `nodes/processing/model_manager.py` - Main Process Singleton**
 
-Manages the server lifecycle and provides the ComfyUI integration:
-
-```python
-class ModelManager:
-    _instance = None
-
-    @classmethod
-    def get_instance(cls):
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
-
-    def ensure_server(self, env_dir):
-        """Start model server if not running."""
-        if self._process is None or self._process.poll() is not None:
-            self._start_server(env_dir)
-
-    def request_unload(self, cache_key=None):
-        """Send unload command to model server."""
-        self._send({"command": "unload", "cache_key": cache_key})
-
-    def shutdown(self):
-        """Kill model server process."""
-        self._send({"command": "shutdown"})
-        self._process.wait(timeout=10)
-
-    def register_with_comfyui(self):
-        """Hook into ComfyUI's memory management."""
-        # See Component 5 below
-```
-
-**3. Modified `LoadSAM3DBodyModel`**
-
-```python
-def load_model(self, model_path):
-    # ... existing config creation ...
-
-    # Ensure model server is running
-    manager = ModelManager.get_instance()
-    manager.ensure_server(env_dir=COMFY_ENV_DIR)
-
-    # Pre-load model in server (non-blocking or blocking)
-    manager.request_load(model_config)
-
-    # Register with ComfyUI memory tracking
-    manager.register_with_comfyui()
-
-    return (model_config,)
-```
-
-**4. Modified `_load_sam3d_model()` in process nodes**
-
-Instead of loading the model directly, the ephemeral workers connect to the
-model server:
-
-```python
-def _load_sam3d_model(model_config):
-    """Connect to persistent model server instead of loading directly."""
-    server_socket = os.environ.get("SAM3D_MODEL_SERVER_SOCKET")
-    if server_socket:
-        # Connect to persistent server
-        client = ModelServerClient(server_socket)
-        client.send({"command": "load", "config": model_config})
-        return client  # Used for inference requests
-    else:
-        # Fallback: direct loading (current behavior)
-        return _load_sam3d_model_direct(model_config)
-```
-
-**5. ComfyUI Memory Management Hook**
-
-```python
-# In __init__.py or model_manager.py
-import comfy.model_management as mm
-
-_original_soft_empty_cache = mm.soft_empty_cache
-
-def _patched_soft_empty_cache(force=False):
-    """Extended cache flush that also unloads SAM3D subprocess model."""
-    _original_soft_empty_cache(force=force)
-
-    manager = ModelManager.get_instance()
-    if manager.is_running():
-        manager.request_unload()
-
-mm.soft_empty_cache = _patched_soft_empty_cache
-```
-
-#### IPC Protocol
-
-Communication between main process / workers and the model server uses JSON
-over a Unix domain socket:
-
-```
--> {"command": "load", "config": {"ckpt_path": "...", "device": "cuda", ...}}
-<- {"status": "ok", "cache_key": "..."}
-
--> {"command": "infer", "cache_key": "...", "image_path": "/tmp/img.jpg",
-    "bbox_threshold": 0.8, "inference_type": "full", ...}
-<- {"status": "ok", "outputs": [...]}
-
--> {"command": "unload", "cache_key": null}  // null = unload all
-<- {"status": "ok"}
-
--> {"command": "ping"}
-<- {"status": "ok"}
-
--> {"command": "shutdown"}
-<- {"status": "ok"}  // server exits
-```
-
-For large tensor results (vertices, joints, etc.), use shared memory blocks to
-avoid serialization overhead, following the same pattern comfy_env uses
-internally.
-
-#### Pros
-
-- Model stays loaded between calls (major performance improvement)
-- Fine-grained unload: frees GPU memory without killing the process
-- Can reload model quickly after unload (process still alive, deps imported)
-- Integrates with ComfyUI's memory management
-- Does not require modifying comfy_env
-
-#### Cons
-
-- Most complex option
-- Custom IPC implementation to build and maintain
-- Two subprocess types to manage (model server + comfy_env workers)
-- Socket-based inference has serialization overhead (mitigated by shared memory)
-
----
-
-### Option B: Kill-Process-on-Flush (Simple)
-
-Keep the current architecture but add a mechanism to forcibly terminate any
-comfy_env subprocess when ComfyUI requests a cache flush. Since model memory is
-freed when the process exits, killing the process IS the unload.
-
-#### Architecture
-
-```
-Main Process
-  |-- Hook soft_empty_cache to kill SAM3D subprocesses
-  |-- Track PIDs of comfy_env workers that loaded SAM3D models
-
-comfy_env workers (unchanged)
-  |-- Load model, run inference, exit normally
-  |-- OR get killed early by the flush hook
-```
-
-#### Implementation
-
-```python
-# In __init__.py
-import comfy.model_management as mm
-import signal
-
-_sam3d_worker_pids = set()
-
-_original_soft_empty_cache = mm.soft_empty_cache
-
-def _patched_soft_empty_cache(force=False):
-    _original_soft_empty_cache(force=force)
-    for pid in list(_sam3d_worker_pids):
+def _deep_delete_model(entry):
+    """Recursively delete model and sub-models to release GPU memory."""
+    model = entry.get("model")
+    if model is not None:
+        # Move to CPU first (frees CUDA memory before Python GC)
         try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
+            model.cpu()
+        except Exception:
             pass
-    _sam3d_worker_pids.clear()
-
-mm.soft_empty_cache = _patched_soft_empty_cache
+        del entry["model"]
+    # Clear remaining references
+    entry.clear()
 ```
 
-#### Pros
+### Component 2: Worker Access from Main Process (__init__.py)
 
-- Very simple to implement
-- No new IPC, no new subprocess management
-- Works with current comfy_env architecture
-
-#### Cons
-
-- **Does not solve the performance problem** - model still reloads every call
-- Killing workers during execution could corrupt results
-- Limited: only useful if comfy_env workers become persistent in the future
-- Race conditions between killing and normal shutdown
-
----
-
-### Option C: Upstream comfy_env Persistent Worker Support
-
-Contribute persistent worker support to `comfy_env` upstream. Workers would
-stay alive between calls with their model cache intact, and accept a shutdown
-signal for cache flushing.
-
-#### Changes to comfy_env
+The main process needs to access the `PersistentVenvWorker` instance to send
+the unload command. comfy_env v0.0.41 stores workers in
+`comfy_env.decorator._workers` (a global dict). We can access them directly.
 
 ```python
-# In wrap.py - add persistent worker option
-def _wrap_node_class(cls, env_dir, ..., persistent=False):
-    if persistent:
-        _worker_pool = {}
+# __init__.py
 
-        @wraps(original)
-        def proxy(self, **kwargs):
-            key = env_dir
-            if key not in _worker_pool or not _worker_pool[key].is_alive():
-                _worker_pool[key] = _create_worker(...)
-            worker = _worker_pool[key]
-            return worker.call_method(...)
+def _get_sam3d_worker():
+    """Get the PersistentVenvWorker for SAM3DBody, if one exists."""
+    try:
+        from comfy_env.decorator import _workers
+        for key, worker in _workers.items():
+            if worker.is_alive():
+                return worker
+    except (ImportError, AttributeError):
+        pass
+    return None
 
-        # Expose shutdown for memory management
-        cls._shutdown_worker = lambda: _worker_pool.pop(env_dir, None)?.shutdown()
-    else:
-        # Current ephemeral behavior
-        ...
+
+def _unload_sam3d_models():
+    """Send unload command to the SAM3D persistent worker."""
+    worker = _get_sam3d_worker()
+    if worker is None:
+        return
+
+    try:
+        # Use existing call_module IPC to invoke the unload function
+        # in the persistent subprocess
+        worker.call_module(
+            module="nodes.processing.process",
+            func="_unload_sam3d_model",
+            timeout=30.0,
+        )
+        print("[SAM3DBody] Model unloaded from worker subprocess")
+    except Exception as e:
+        print(f"[SAM3DBody] Failed to unload model: {e}")
+        # Fallback: kill the worker entirely
+        try:
+            worker.shutdown()
+        except Exception:
+            pass
 ```
 
-#### Configuration
+### Component 3: ComfyUI Memory Management Hook (__init__.py)
 
-```toml
-# comfy-env.toml
-[options]
-persistent_workers = true
-```
-
-#### ComfyUI Hook
+Hook into ComfyUI's `soft_empty_cache` so that when ComfyUI flushes its cache,
+we also unload the SAM3D model from the subprocess.
 
 ```python
-# In __init__.py
-def _on_cache_flush():
-    for cls in [SAM3DBodyProcess, SAM3DBodyProcessAdvanced, ...]:
-        if hasattr(cls, '_shutdown_worker'):
-            cls._shutdown_worker()
+# __init__.py
+
+def _install_memory_hook():
+    """Patch ComfyUI's soft_empty_cache to also unload SAM3D models."""
+    try:
+        import comfy.model_management as mm
+    except ImportError:
+        return  # Not running inside ComfyUI
+
+    _original = mm.soft_empty_cache
+
+    def _patched_soft_empty_cache(force=False):
+        _original(force=force)
+        _unload_sam3d_models()
+
+    mm.soft_empty_cache = _patched_soft_empty_cache
+
+# Install hook at import time
+_install_memory_hook()
 ```
 
-#### Pros
+### Component 4: Fallback Robustness
 
-- Cleanest architecture - works within comfy_env's design
-- Benefits all comfy_env users, not just SAM3D
-- Minimal code in this node pack
-- Model persistence handled by worker process lifecycle
+If `call_module` fails (e.g., the module path doesn't resolve in the worker's
+sys.path), fall back to `call_method` targeting the process node class, or
+ultimately kill the worker:
 
-#### Cons
+```python
+def _unload_sam3d_models():
+    worker = _get_sam3d_worker()
+    if worker is None:
+        return
 
-- Requires upstream comfy_env changes (may take time to merge)
-- Less fine-grained than Option A (kills whole worker vs. targeted unload)
-- Depends on external project's release cycle
+    # Strategy 1: call_module (cleanest -- frees VRAM, keeps worker alive)
+    try:
+        worker.call_module(
+            module="nodes.processing.process",
+            func="_unload_sam3d_model",
+            timeout=30.0,
+        )
+        return
+    except Exception:
+        pass
 
----
+    # Strategy 2: shutdown worker entirely (frees all VRAM, slower reload)
+    try:
+        worker.shutdown()
+        # Remove from comfy_env's worker cache so it gets recreated next call
+        from comfy_env.decorator import _workers, _workers_lock
+        with _workers_lock:
+            to_remove = [k for k, v in _workers.items() if v is worker]
+            for k in to_remove:
+                del _workers[k]
+    except Exception as e:
+        print(f"[SAM3DBody] Failed to shutdown worker: {e}")
+```
 
-## Recommendation
+## Alternative Considered: Worker Shutdown Only
 
-**Option A (Persistent Model Server)** is recommended for the following reasons:
+Instead of adding an unload function, we could simply kill the worker on cache
+flush and let it be recreated on the next call.
 
-1. **Solves both problems**: model persistence for performance AND controlled
-   unloading for memory management.
+```python
+def _unload_sam3d_models():
+    worker = _get_sam3d_worker()
+    if worker:
+        worker.shutdown()
+```
 
-2. **Self-contained**: no external dependencies to modify, no upstream PRs to
-   wait for.
+**Pros**: Zero changes to process.py / process_multiple.py. Very simple.
 
-3. **Fine-grained control**: can unload the model while keeping the server
-   process alive (fast reload since Python + deps are already imported).
+**Cons**: Killing the worker means the next inference call must:
+1. Spawn a new Python subprocess
+2. Import all SAM3D dependencies (detectron2, pytorch-lightning, etc.)
+3. Reload the model from disk
 
-4. **ComfyUI integration**: hooks into the memory manager so the model is
-   treated as a first-class VRAM consumer.
-
-Option C should be pursued in parallel as a longer-term improvement to
-comfy_env, but the node pack shouldn't block on it.
+This is significantly slower than the recommended approach where the worker
+stays alive and only the model weights are freed. The subprocess restart +
+dependency re-import alone can take 15-30 seconds, vs near-instant for the
+targeted unload.
 
 ## Implementation Phases
 
-### Phase 1: Model Server Core
+### Phase 1: Add Unload Function
+- Add `_unload_sam3d_model()` and `_deep_delete_model()` to `process.py`
+- Add matching function to `process_multiple.py`
+- Test: call the function directly in the subprocess, verify VRAM is freed
+  via `nvidia-smi`
 
-Create the persistent model server subprocess:
-- `nodes/processing/model_server.py` - server with socket IPC
-- `nodes/processing/model_client.py` - client library for workers
-- Socket protocol for load/infer/unload/ping/shutdown
-- Shared memory for tensor transfer (reuse comfy_env patterns)
+### Phase 2: Main Process Hook
+- Add `_get_sam3d_worker()`, `_unload_sam3d_models()`, and
+  `_install_memory_hook()` to `__init__.py`
+- Add fallback path (shutdown worker if call_module fails)
+- Test: trigger `soft_empty_cache()` from ComfyUI, verify VRAM is freed
 
-### Phase 2: Node Integration
-
-Modify existing nodes to use the model server:
-- Update `_load_sam3d_model()` in `process.py` and `process_multiple.py`
-- Update `LoadSAM3DBodyModel` in `load_model.py` to start/manage server
-- Add `ModelManager` singleton in main process
-- Maintain fallback to direct loading for compatibility
-
-### Phase 3: ComfyUI Memory Integration
-
-Hook into ComfyUI's memory management:
-- Patch `soft_empty_cache` to trigger model unloading
-- Track approximate VRAM usage for ComfyUI's memory accounting
-- Handle edge cases (server crash, reconnection, concurrent access)
-
-### Phase 4: Testing and Hardening
-
-- Test model load/unload cycles
-- Test concurrent workflow execution
-- Test server crash recovery
-- Test interaction with ComfyUI's memory pressure scenarios
-- Benchmark: measure load time savings from persistence
-- Benchmark: measure VRAM recovery on unload
+### Phase 3: Edge Cases and Hardening
+- Handle worker already dead (process crashed)
+- Handle concurrent unload + inference (use worker's `_lock`)
+- Handle module import path resolution in worker (may need to adjust the
+  module path used in `call_module` to match worker's sys.path)
+- Test: run workflow → unload → run workflow again (verify reload works)
+- Test: rapid flush during inference (verify no corruption)
 
 ## File Changes Summary
 
 | File | Change |
 |------|--------|
-| `nodes/processing/model_server.py` | **New** - Persistent model server subprocess |
-| `nodes/processing/model_client.py` | **New** - Socket client for workers |
-| `nodes/processing/model_manager.py` | **New** - Main process server lifecycle manager |
-| `nodes/processing/load_model.py` | **Modified** - Start server, register with ComfyUI |
-| `nodes/processing/process.py` | **Modified** - Use model client instead of direct load |
-| `nodes/processing/process_multiple.py` | **Modified** - Use model client instead of direct load |
-| `__init__.py` | **Modified** - Initialize memory management hooks |
+| `nodes/processing/process.py` | **Modified** - Add `_unload_sam3d_model()`, `_deep_delete_model()` |
+| `nodes/processing/process_multiple.py` | **Modified** - Add matching unload functions |
+| `__init__.py` | **Modified** - Add memory hook, worker access, unload orchestration |
+
+No new files needed. No changes to comfy_env.
